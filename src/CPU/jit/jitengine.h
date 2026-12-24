@@ -625,7 +625,15 @@ private:
   JitFlatIndex<EdgeKey>  m_edge_entries{8192};  // (page, edge) -> its m_edges entry
   std::vector<EdgeEntry> m_edges;
   void note_edge_page(uint64_t page, void* key);
+  // Direct exits seen once since the last flush, not patched yet (see patch_edge()).
+  struct HeldEdge { void* tagged; uint64_t tag, vgen_bits; void* body; void* same_page_body; bool target_global; };
+  static constexpr int kHeldEdges = 16;
+  HeldEdge m_held[kHeldEdges];
+  int      m_held_count = 0;
+  void patch_edge_now(void* tagged, uint64_t tag, uint64_t vgen_bits, void* body,
+                      bool target_global, void* same_page_body);
   static void clear_edge(void* key);            // un-patch a site or empty a LinkSlot array
+  static void clear_edges(const JitFlatIndex<void*>& edges);   // clear_edge() for a whole set
   uint64_t m_code_bytes;  // compiled bytes since last reclaim (see flush())
   bool     m_reclaim_pending = false;   // flush() hit kReclaimBytes; reclaim at the next dispatch boundary
   void*    m_rt;          // asmjit::JitRuntime*

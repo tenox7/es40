@@ -509,14 +509,49 @@ void CJitEngine::flush_non_global()
   // As with a full flush, trace_ok() checks every segment after the epoch change.
 }
 
+#if defined(ES40_JIT_A64) && defined(__APPLE__)
+// sys_icache_invalidate() costs about 0.4 us, nearly all of it the closing DSB. Links are
+// cleared and set again by the thousand on every process switch, so split it: IC IVAU per
+// site, and one barrier per batch.
+#define ES40_JIT_BATCH_SITES 1
+static inline void site_ic_invalidate(const void* p) { __asm__ __volatile__("ic ivau, %0" :: "r"(p) : "memory"); }
+static inline void site_store_barrier() { __asm__ __volatile__("dsb ish" ::: "memory"); }
+static inline void site_fetch_barrier() { __asm__ __volatile__("dsb ish\n\tisb" ::: "memory"); }
+#endif
+
 // Retargets a direct exit; false beyond rel32 reach. Same-thread write only.
-static bool write_site(CJitEngine::PatchSite* s, const uint8_t* target)
+// writable: the caller holds a write scope (only with ES40_JIT_BATCH_SITES).
+static bool write_site(CJitEngine::PatchSite* s, const uint8_t* target, bool writable = false)
 {
+  (void) writable;
 #if defined(ES40_JIT_A64)
   // `b imm26`: +-128 MB, word aligned. The scope handles W^X hosts and the I-cache flush.
   const int64_t rel = (int64_t) (target - s->site);
   if ((rel & 3) != 0 || rel < -(int64_t(1) << 27) || rel >= (int64_t(1) << 27)) return false;
   const uint32_t ins = 0x14000000u | ((uint32_t) (rel >> 2) & 0x03ffffffu);
+#if defined(ES40_JIT_BATCH_SITES)
+  // Leaving the stub needs no barrier: a B may be replaced by a B at any time, and until the
+  // new one is seen the stub only returns to the dispatcher, which patches the site again.
+  const int64_t stub_rel = (int64_t) (s->stub - s->site);
+  uint32_t cur;
+  memcpy(&cur, s->site, sizeof(cur));
+  if (target != s->stub && cur == (0x14000000u | ((uint32_t) (stub_rel >> 2) & 0x03ffffffu))) {
+    if (writable) {
+      memcpy(s->site, &ins, sizeof(ins));
+    } else {
+      asmjit::VirtMem::ProtectJitReadWriteScope scope(s->site, sizeof(ins),
+                                                      asmjit::VirtMem::CachePolicy::kNeverFlush);
+      memcpy(s->site, &ins, sizeof(ins));
+    }
+    site_ic_invalidate(s->site);
+    return true;
+  }
+#endif
+  if (writable) {
+    memcpy(s->site, &ins, sizeof(ins));
+    asmjit::VirtMem::flush_instruction_cache(s->site, sizeof(ins));
+    return true;
+  }
   {
     asmjit::VirtMem::ProtectJitReadWriteScope scope(s->site, sizeof(ins));
     memcpy(s->site, &ins, sizeof(ins));
@@ -612,7 +647,9 @@ void CJitEngine::authorize_native(JitBlock* block, uint32_t mode)
 #else
   {
     // The permission mask is stored in JIT memory, so writes need the W^X scope.
-    asmjit::VirtMem::ProtectJitReadWriteScope scope(proof, sizeof(*proof));
+    // It is read as data, so the I-cache does not matter.
+    asmjit::VirtMem::ProtectJitReadWriteScope scope(proof, sizeof(*proof),
+                                                    asmjit::VirtMem::CachePolicy::kNeverFlush);
     proof->epoch = m_exec_epoch;
     proof->mode_mask = mode_mask;
   }
@@ -635,8 +672,61 @@ void CJitEngine::clear_edge(void* key)
   }
 }
 
+// Clear a whole set of edges. No stale branch may survive the return.
+void CJitEngine::clear_edges(const JitFlatIndex<void*>& edges)
+{
+#if defined(ES40_JIT_BATCH_SITES)
+  if (!edges.size()) return;
+  bool sites = false;
+  {
+    asmjit::VirtMem::ProtectJitReadWriteScope scope(nullptr, 0, asmjit::VirtMem::CachePolicy::kNeverFlush);
+    edges.for_each([&](void* key) {
+      if (!((uintptr_t) key & 2)) { clear_edge(key); return; }
+      const PatchSite* s = (const PatchSite*) ((uintptr_t) key & ~(uintptr_t) 3);
+      const uint32_t ins = 0x14000000u | ((uint32_t) ((s->stub - s->site) >> 2) & 0x03ffffffu);
+      memcpy(s->site, &ins, sizeof(ins));
+      sites = true;
+    });
+  }
+  if (!sites) return;
+  site_store_barrier();
+  edges.for_each([](void* key) {
+    if ((uintptr_t) key & 2)
+      site_ic_invalidate(((const PatchSite*) ((uintptr_t) key & ~(uintptr_t) 3))->site);
+  });
+  site_fetch_barrier();
+#else
+  edges.for_each(clear_edge);
+#endif
+}
+
 void CJitEngine::patch_edge(void* tagged, uint64_t tag, uint64_t vgen_bits, void* body,
                             bool target_global, void* same_page_body)
+{
+#if defined(ES40_JIT_BATCH_SITES)
+  // Making code memory writable costs more than a trip through the dispatcher, and many edges
+  // run once between two flushes. Hold direct exits back until one is wanted again, then patch
+  // all of them in one go. A flush drops the queue: a held edge is a link not made yet.
+  if ((uintptr_t) tagged & 2) {
+    bool again = false;
+    for (int i = 0; i < m_held_count; ++i)
+      if (m_held[i].tagged == tagged) { again = true; m_held[i] = { tagged, tag, vgen_bits, body, same_page_body, target_global }; break; }
+    if (!again) m_held[m_held_count++] = { tagged, tag, vgen_bits, body, same_page_body, target_global };
+    if (!again && m_held_count < kHeldEdges) return;
+    asmjit::VirtMem::ProtectJitReadWriteScope scope(nullptr, 0, asmjit::VirtMem::CachePolicy::kNeverFlush);
+    for (int i = 0; i < m_held_count; ++i) {
+      const HeldEdge& h = m_held[i];
+      patch_edge_now(h.tagged, h.tag, h.vgen_bits, h.body, h.target_global, h.same_page_body);
+    }
+    m_held_count = 0;
+    return;
+  }
+#endif
+  patch_edge_now(tagged, tag, vgen_bits, body, target_global, same_page_body);
+}
+
+void CJitEngine::patch_edge_now(void* tagged, uint64_t tag, uint64_t vgen_bits, void* body,
+                                bool target_global, void* same_page_body)
 {
   const uintptr_t raw = (uintptr_t) tagged;
   const bool global_src = (raw & 1) == 0;
@@ -651,7 +741,12 @@ void CJitEngine::patch_edge(void* tagged, uint64_t tag, uint64_t vgen_bits, void
     void* const direct_body = m_profile.instruction_fetch.jit_same_page_access
         && same_page_body && !((s->source_tag | tag) & 1)
         && ((s->source_tag ^ tag) & ~UINT64_C(0x1fff)) == 0 ? same_page_body : body;
-    if (!write_site(s, (const uint8_t*) direct_body)) {
+#if defined(ES40_JIT_BATCH_SITES)
+    const bool writable = true;                       // patch_edge() holds the write scope
+#else
+    const bool writable = false;
+#endif
+    if (!write_site(s, (const uint8_t*) direct_body, writable)) {
 #ifdef JIT_STATS
       m_patch_unreachable++;
 #endif
@@ -702,6 +797,7 @@ void CJitEngine::note_edge_page(uint64_t page, void* key)
 
 void CJitEngine::invalidate_links_page(uint64_t virt_page)
 {
+  m_held_count = 0;
   ++m_exec_epoch;   // reauthorized targets discard their previous mode bits
   const uint64_t page = translation_page_key(virt_page);
   for (int i = 0; i < kJumpCacheEntries; ++i)
@@ -727,6 +823,7 @@ void CJitEngine::invalidate_links_page(uint64_t virt_page)
 // allocated until the next reclaim, so edges out of it remain safe to clear later.
 void CJitEngine::unlink_block(const JitBlock& v)
 {
+  m_held_count = 0;
   const void* const body = (const uint8_t*) (const void*) v.code + v.body_off;
   const void* const same_page = v.jit_body_same_page;
   auto into_v = [&](const void* p) { return p && (p == body || p == same_page); };
@@ -760,6 +857,7 @@ void CJitEngine::unlink_block(const JitBlock& v)
 
 void CJitEngine::invalidate_links(int cause)
 {
+  m_held_count = 0;
   ++m_exec_epoch;
 #ifdef JIT_STATS
   m_link_invalidations++;
@@ -769,7 +867,7 @@ void CJitEngine::invalidate_links(int cause)
   (void) cause;
 #endif
   ++m_jc_gen;
-  m_active_links.for_each(clear_edge);
+  clear_edges(m_active_links);
   m_active_links.clear();
   m_global_src_links.clear();
   m_page_edges.clear();
@@ -794,12 +892,13 @@ void CJitEngine::invalidate_links_mode()
 // ASN switch: global-source edges only; they stay registered for the next epoch bump.
 void CJitEngine::invalidate_links_global()
 {
+  m_held_count = 0;
   ++m_exec_epoch;   // reauthorized targets discard mode bits from the previous ASN
 #ifdef JIT_STATS
   m_asn_link_clears++;
   m_asn_links_cleared += m_global_src_links.size();
 #endif
-  m_global_src_links.for_each(clear_edge);
+  clear_edges(m_global_src_links);
   m_global_src_links.clear();
 }
 #ifdef JIT_VERIFY
