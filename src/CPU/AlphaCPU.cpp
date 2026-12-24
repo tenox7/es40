@@ -4499,6 +4499,7 @@ int CAlphaCPU::RestoreState(FILE* f)
 		}
 	}
 	memcpy(&state, saved.data(), sizeof(state));
+	tb_filter_rebuild();
 	if (has_swap)
 		memcpy(&m_pal_temp_write, saved.data() + sizeof(state), sizeof(m_pal_temp_write));
 	else
@@ -4544,7 +4545,42 @@ int CAlphaCPU::RestoreState(FILE* f)
 
  //\{
 
- /**
+ void CAlphaCPU::tb_filter_note(int t, int i)
+{
+	TbFilter& f = m_tb_filter[t];
+	if (f.off) return;
+	if (f.mask_index[i])
+	{
+		--f.count[f.slot[i]];
+		--f.mask_used[f.mask_index[i] - 1];
+		f.mask_index[i] = 0;
+	}
+	const auto& e = state.tb[t][i];
+	int m = -1;
+	for (int k = 0; k < kTbFilterMasks; ++k)
+	{
+		if (f.mask_used[k] && f.mask[k] == e.match_mask) { m = k; break; }
+		if (!f.mask_used[k] && m < 0) m = k;
+	}
+	if (m < 0) { f.off = true; return; }
+	f.mask[m] = e.match_mask;
+	++f.mask_used[m];
+	f.mask_index[i] = (u8)(m + 1);
+	f.slot[i] = (u16)tb_filter_slot(e.virt & e.match_mask);
+	++f.count[f.slot[i]];
+}
+
+void CAlphaCPU::tb_filter_rebuild()
+{
+	for (int t = 0; t < 2; ++t)
+	{
+		tb_filter_clear(t);
+		for (int i = 0; i < TB_ENTRIES; ++i)
+			if (state.tb[t][i].valid) tb_filter_note(t, i);
+	}
+}
+
+/**
   * \brief Find translation-buffer entry
   *
   * Try to find a translation-buffer entry that maps the page inside which
@@ -4577,6 +4613,8 @@ int CAlphaCPU::FindTBEntry(u64 virt, int flags, int asn)
 	if (state.tb[t][i].valid
 		&& !((state.tb[t][i].virt ^ virt) & state.tb[t][i].match_mask)
 		&& TB_ASN_MATCH(state.tb[t][i]))	{ m_tb_idx[t][h] = (u16)(i + 1); return i; }
+
+	if (!tb_may_match(t, virt)) return -1;
 
 	const int slots = t == TB_INDEX_DATA && m_profile.tb_fill.indexed_dtb_entries
 		? m_profile.tb_fill.indexed_dtb_entries : TB_ENTRIES;
@@ -4939,6 +4977,7 @@ void CAlphaCPU::add_tb(u64 virt, u64 pte_phys, u64 pte_flags, int flags, int asn
 #endif
 	state.last_found_tb[t][rw] = i;
 	m_tb_idx[t][tb_idx_slot(fill.virt)] = (u16)(i + 1);
+	tb_filter_note(t, i);
 
 	if (itb_changed)
 		itb_mapping_changed();
@@ -4993,6 +5032,7 @@ void CAlphaCPU::tbia(int flags)
 	int i;
 	for (i = 0; i < TB_ENTRIES; i++)
 		state.tb[t][i].valid = false;
+	tb_filter_clear(t);
 #ifdef JIT_STATS
 	if (t == TB_INDEX_DATA) m_stat_tb[4]++;
 #endif
@@ -5074,7 +5114,8 @@ void CAlphaCPU::tbis_d(u64 virt, int asn)
 	m_stat_tb[6]++;
 #endif
 
-	for (int i = 0; i < TB_ENTRIES; i++)
+	const int slots = tb_may_match(TB_INDEX_DATA, virt) ? TB_ENTRIES : 0;
+	for (int i = 0; i < slots; i++)
 	{
 		if (state.tb[TB_INDEX_DATA][i].valid
 			&& !((state.tb[TB_INDEX_DATA][i].virt ^ virt) & state.tb[TB_INDEX_DATA][i].match_mask)

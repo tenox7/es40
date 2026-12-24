@@ -757,6 +757,33 @@ private:
   static inline u32 tb_idx_slot(u64 virt) { return ((u32)(virt >> 13) * 0x9E3779B1u) >> (32 - kTbIdxBits); }
   u16 m_tb_idx[2][1 << kTbIdxBits] = {};
   inline void tb_index_clear(int t) { memset(m_tb_idx[t], 0, sizeof(m_tb_idx[t])); }
+  // Presence filter for state.tb[]: proves that no entry can match an address, so a miss or a
+  // single invalidate of an absent page needs no scan of the whole TB. It counts the entries per
+  // hashed page number and match mask. Invalidation leaves the counts: they may only be too high.
+  static constexpr int kTbFilterBits = 12;
+  static constexpr int kTbFilterMasks = 8;
+  struct TbFilter
+  {
+    u16  count[1 << kTbFilterBits];
+    u64  mask[kTbFilterMasks];
+    u32  mask_used[kTbFilterMasks];
+    u16  slot[TB_ENTRIES];          // bucket that counts this entry
+    u8   mask_index[TB_ENTRIES];    // 1 + its mask, 0 = not counted
+    bool off;                       // more different masks than fit: always scan
+  };
+  TbFilter m_tb_filter[2] = {};
+  static inline u32 tb_filter_slot(u64 virt) { return (u32)(((virt >> 13) * U64(0x9E3779B97F4A7C15)) >> (64 - kTbFilterBits)); }
+  inline void tb_filter_clear(int t) { memset(&m_tb_filter[t], 0, sizeof(m_tb_filter[t])); }
+  void tb_filter_note(int t, int i);   // entry i was filled
+  void tb_filter_rebuild();
+  inline bool tb_may_match(int t, u64 virt) const
+  {
+    const TbFilter& f = m_tb_filter[t];
+    if (f.off) return true;
+    for (int m = 0; m < kTbFilterMasks; ++m)
+      if (f.mask_used[m] && f.count[tb_filter_slot(virt & f.mask[m])]) return true;
+    return false;
+  }
   static constexpr int kDpcEntries = 1 << kDpcBits;
   static constexpr u64 kDpcMask    = (u64) kDpcEntries - 1;
   static inline u64 dpc_index(u64 va) { return (va >> 13) & kDpcMask; }
