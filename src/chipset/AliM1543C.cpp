@@ -403,6 +403,13 @@ void CAliM1543C::init()
 	state.toy_stored_data[0x0a] = 0x26;   // divider on, periodic rate 1024Hz
 
 	arc_year_compat = myCfg->get_myParent()->get_bool_value("arc_year_compat", false);
+	{
+		const u64 base = myCfg->get_myParent()->get_num_value("toy.base_year", false,
+			arc_year_compat ? 1980 : 0);
+		if (base && (base < 1900 || base > 2000))
+			FAILURE(InvalidArgument, "toy.base_year must be from 1900 to 2000");
+		toy_base_year = (int)base;
+	}
 
 	// Optional absolute time override from sys0:
 	//   time = "YYYY-MM-DD" or "YYYY-MM-DD HH:MM:SS"
@@ -1576,7 +1583,7 @@ void CAliM1543C::toy_write(u32 address, u8 data)
 				state.toy_stored_data[6] = (u8)(stime.tm_wday + 1);
 				state.toy_stored_data[7] = (u8)(stime.tm_mday);
 				state.toy_stored_data[8] = (u8)(stime.tm_mon + 1);
-				state.toy_stored_data[9] = (u8)(arc_year_compat ? (stime.tm_year - 80) : (stime.tm_year % 100));
+				state.toy_stored_data[9] = (u8)toy_year_encode(stime.tm_year);
 			}
 			else
 			{
@@ -1599,7 +1606,7 @@ void CAliM1543C::toy_write(u32 address, u8 data)
 				state.toy_stored_data[7] = (u8)(((stime.tm_mday / 10) << 4) | (stime.tm_mday % 10));
 				state.toy_stored_data[8] = (u8)((((stime.tm_mon + 1) / 10) << 4) | ((stime.tm_mon + 1) % 10));
 				{
-					int yy_dec = arc_year_compat ? (stime.tm_year - 80) : (stime.tm_year % 100);
+					int yy_dec = toy_year_encode(stime.tm_year);
 					state.toy_stored_data[9] = (u8)(((yy_dec / 10) << 4) | (yy_dec % 10));
 				}
 			}
@@ -1746,15 +1753,7 @@ void CAliM1543C::toy_write(u32 address, u8 data)
 			st.tm_hour = binary ? hh : from_bcd(hh);
 			st.tm_mday = binary ? dd : from_bcd(dd);
 			st.tm_mon  = (binary ? mo : from_bcd(mo)) - 1;
-			if (arc_year_compat)
-			{
-				st.tm_year = (binary ? yy : from_bcd(yy)) + 80;   // 1980-base
-			}
-			else
-			{
-				st.tm_year = binary ? yy : from_bcd(yy);
-				if (st.tm_year < 70) st.tm_year += 100;   // 20XX pivot
-			}
+			st.tm_year = toy_year_decode(binary ? yy : from_bcd(yy));
 
 			if (!h24 &&  pm && st.tm_hour < 12) st.tm_hour += 12;
 			if (!h24 && !pm && st.tm_hour == 12) st.tm_hour = 0;

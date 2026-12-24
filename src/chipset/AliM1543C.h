@@ -345,6 +345,23 @@ private:
   // this off and accept ARC's year-20 display, or set it true and answer
   // the boot time prompts
   bool arc_year_compat;
+
+  // sys0 "toy.base_year" config: the year that TOY year 0 stands for, such as
+  // 1952 for Tru64 UNIX. 0: year mod 100, with a pivot at 70. arc_year_compat
+  // is the same as 1980.
+  int toy_base_year = 0;
+
+  // The year byte of the TOY clock for a year of struct tm, and back
+  int toy_year_encode(int tm_year) const
+  {
+    return toy_base_year ? (((tm_year + 1900 - toy_base_year) % 100) + 100) % 100
+                         : tm_year % 100;
+  }
+  int toy_year_decode(int yy) const
+  {
+    return toy_base_year ? yy + toy_base_year - 1900
+                         : (yy < 70 ? yy + 100 : yy);
+  }
 };
 
 extern CAliM1543C* theAli;

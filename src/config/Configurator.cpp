@@ -768,7 +768,7 @@ typedef struct
 static const char* const kv_none[] = { 0 };
 static const char* const kv_clipper[] = {
   "memory.bits", "rom.srm", "rom.flash", "rom.dpr", "rom.toy", "time",
-  "arc_year_compat", "exit_on_pal_halt", "graphics.multihead", "qmp.port", "debug.stop_on_decode_conflict",
+  "arc_year_compat", "toy.base_year", "exit_on_pal_halt", "graphics.multihead", "qmp.port", "debug.stop_on_decode_conflict",
   "debug.shared_read_policy", "debug.shared_read_claimant", "framebuffer.path", 0 };
 static const char* const kv_jensen[] = {
   "memory.bits", "rom.srom", "rom.flash0", "rom.flash1", "rom.toy", "time", "qmp.port", 0 };
